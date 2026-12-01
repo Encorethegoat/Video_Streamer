@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Universal Stream & Save Player</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: #111;
+      color: #f4f4f4;
+      display: flex;
+      justify-content: center;
+      padding: 2rem 1rem;
+    }
+    .container {
+      width: 100%;
+      max-width: 900px;
+      border: 3px solid #f4f4f4;
+      background: #1a1a1a;
+      padding: 1.5rem;
+      box-shadow: 6px 6px 0 #f4f4f4;
+    }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+      margin-bottom: 1rem;
+    }
+    h1 { font-size: 1.35rem; text-transform: uppercase; }
+    .badges { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+    .file-badge {
+      font-size: 0.8rem;
+      padding: 0.35rem 0.65rem;
+      border: 2px solid #f4f4f4;
+      background: #000;
+      color: #f4f4f4;
+    }
+    video {
+      width: 100%;
+      max-height: 520px;
+      background: #000;
+      border: 2px solid #f4f4f4;
+      margin-bottom: 1rem;
+    }
+    .controls {
+      display: flex;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+      margin-bottom: 1rem;
+    }
+    button {
+      font-family: inherit;
+      font-weight: 700;
+      padding: 0.75rem 1.25rem;
+      border: 2px solid #f4f4f4;
+      background: #f4f4f4;
+      color: #111;
+      cursor: pointer;
+      text-transform: uppercase;
+    }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    button.secondary { background: #111; color: #f4f4f4; }
+    .hidden { display: none; }
+    .progress-wrap {
+      width: 100%;
+      height: 20px;
+      border: 2px solid #f4f4f4;
+      background: #000;
+      margin-bottom: 0.75rem;
+    }
+    .progress-bar {
+      height: 100%;
+      width: 0%;
+      background: #f4f4f4;
+      transition: width 0.2s linear;
+    }
+    .stats { font-size: 0.9rem; color: #ccc; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <h1>Stream = Saved File</h1>
+      <div class="badges">
+        <div id="modeBadge" class="file-badge hidden"></div>
+        <div id="fileBadge" class="file-badge">Checking host video...</div>
+      </div>
+    </div>
+
+    <video id="video" controls playsinline></video>
+
+    <div class="controls">
+      <button id="pickBtn" class="secondary hidden">Pick / Change Video (Host)</button>
+      <button id="startBtn" disabled>Choose Save Location & Stream</button>
+      <button id="stopBtn" class="secondary" disabled>Stop & Keep Downloaded Part</button>
+    </div>
+
+    <div class="progress-wrap">
+      <div id="progressBar" class="progress-bar"></div>
+    </div>
+    <div id="stats" class="stats">Idle. Works with any video format (MP4, MKV, MOV, AVI).</div>
+  </div>
+
+  <script>
+    const video = document.getElementById("video");
+    const pickBtn = document.getElementById("pickBtn");
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const fileBadge = document.getElementById("fileBadge");
+    const modeBadge = document.getElementById("modeBadge");
+    const progressBar = document.getElementById("progressBar");
+    const stats = document.getElementById("stats");
+
+    let abortController = null;
+    let writableStream = null;
+    let currentInfo = {
+      filename: "downloaded_stream.mp4",
+      duration: 0,
+      mime_codec: 'video/mp4; codecs="avc1.640028, mp4a.40.2"',
+    };
+
+    const formatSize = (bytes) => {
+      if (bytes >= 1024 ** 3) return (bytes / 1024 ** 3).toFixed(2) + " GB";
+      return (bytes / 1024 ** 2).toFixed(2) + " MB";
+    };
+
+    const formatTime = (sec) => {
+      if (!sec || !isFinite(sec)) return "0:00";
+      const h = Math.floor(sec / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      const s = Math.floor(sec % 60).toString().padStart(2, "0");
+      return h > 0 ? `${h}:${m.toString().padStart(2, "0")}:${s}` : `${m}:${s}`;
+    };
+
+    function applyInfo(data) {
+      if (data.is_host) pickBtn.classList.remove("hidden");
+
+      if (data.ready) {
+        currentInfo = data;
+        fileBadge.textContent = `${data.original_name} (${formatSize(data.size)})`;
+        if (data.mode) {
+          modeBadge.textContent = data.mode;
+          modeBadge.classList.remove("hidden");
+        }
+        startBtn.disabled = false;
+      } else {
+        fileBadge.textContent = "No video selected on host";
+        modeBadge.classList.add("hidden");
+        startBtn.disabled = true;
+      }
+    }
+
+    async function refreshInfo() {
+      try {
+        const res = await fetch("/info");
+        applyInfo(await res.json());
+      } catch {
+        fileBadge.textContent = "Cannot reach server";
+      }
+    }
+
+    pickBtn.addEventListener("click", async () => {
+      pickBtn.disabled = true;
+      stats.textContent = "Check your taskbar — Windows file picker is open...";
+      try {
+        const res = await fetch("/select-file", { method: "POST" });
+        const data = await res.json();
+        applyInfo(data);
+        stats.textContent = data.ready
+          ? `Loaded: ${data.original_name} (${data.mode}). Ready to stream.`
+          : "No file selected.";
+      } catch (err) {
+        stats.textContent = `Could not open picker: ${err.message}`;
+      } finally {
+        pickBtn.disabled = false;
+      }
+    });
+
+    function waitForUpdateEnd(sb) {
+      return new Promise((resolve) => {
+        if (!sb.updating) return resolve();
+        sb.addEventListener("updateend", resolve, { once: true });
+      });
+    }
+
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    async function appendWithBackpressure(sb, chunk) {
+      while (true) {
+        if (video.error) {
+          throw new Error(`Player error: ${video.error.message || video.error.code}`);
+        }
+
+        // Evict already-watched frames (>20s behind playhead) so RAM stays low
+        if (video.currentTime > 25 && sb.buffered.length > 0) {
+          const removeEnd = video.currentTime - 20;
+          if (sb.buffered.start(0) < removeEnd) {
+            await waitForUpdateEnd(sb);
+            sb.remove(0, removeEnd);
+            await waitForUpdateEnd(sb);
+          }
+        }
+
+        try {
+          await waitForUpdateEnd(sb);
+          sb.appendBuffer(chunk);
+          await waitForUpdateEnd(sb);
+          return;
+        } catch (err) {
+          if (err.name === "QuotaExceededError") {
+            await sleep(500);
+          } else {
+            throw err;
+          }
+        }
+      }
+    }
+
+    startBtn.addEventListener("click", async () => {
+      if (!("showSaveFilePicker" in window)) {
+        stats.textContent = "Direct disk saving requires Chrome, Edge, or Brave over HTTPS or localhost.";
+        return;
+      }
+
+      // Refresh latest video info before starting
+      await refreshInfo();
+      const mimeCodec = currentInfo.mime_codec;
+
+      if (!MediaSource.isTypeSupported(mimeCodec)) {
+        stats.textContent = `Codec not supported by browser: ${mimeCodec}`;
+        return;
+      }
+
+      try {
+        const fileHandle = await window.showSaveFilePicker({
+          suggestedName: currentInfo.filename || "downloaded_stream.mp4",
+          types: [{ description: "MP4 Video", accept: { "video/mp4": [".mp4"] } }],
+        });
+        writableStream = await fileHandle.createWritable();
+      } catch {
+        return;
+      }
+
+      startBtn.disabled = true;
+      pickBtn.disabled = true;
+      stopBtn.disabled = false;
+      progressBar.style.width = "0%";
+      stats.textContent = "Starting stream...";
+      abortController = new AbortController();
+
+      const mediaSource = new MediaSource();
+      video.src = URL.createObjectURL(mediaSource);
+
+      mediaSource.addEventListener("sourceopen", async () => {
+        const sourceBuffer = mediaSource.addSourceBuffer(mimeCodec);
+        let receivedBytes = 0;
+
+        try {
+          const response = await fetch("/stream", { signal: abortController.signal });
+          if (!response.ok) {
+            const errText = await response.text();
+            throw new Error(errText || `Server returned ${response.status}`);
+          }
+
+          const reader = response.body.getReader();
+          let startedPlayback = false;
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+
+            // 1. Write exact chunk straight to disk
+            await writableStream.write(value);
+
+            // 2. Feed exact same chunk to video player
+            await appendWithBackpressure(sourceBuffer, value);
+
+            receivedBytes += value.byteLength;
+
+            // Update progress using buffered video time vs total duration
+            let pct = 0;
+            let bufferedEnd = 0;
+            if (sourceBuffer.buffered.length > 0) {
+              bufferedEnd = sourceBuffer.buffered.end(sourceBuffer.buffered.length - 1);
+              if (currentInfo.duration > 0) {
+                pct = Math.min(100, (bufferedEnd / currentInfo.duration) * 100);
+                progressBar.style.width = `${pct.toFixed(1)}%`;
+              }
+            }
+
+            stats.textContent =
+              `Streamed & Saved: ${formatSize(receivedBytes)}` +
+              (currentInfo.duration > 0
+                ? ` | Buffered: ${formatTime(bufferedEnd)} / ${formatTime(currentInfo.duration)} (${pct.toFixed(1)}%)`
+                : "");
+
+            if (!startedPlayback && bufferedEnd > 1.5) {
+              startedPlayback = true;
+              video.play().catch(() => {});
+            }
+          }
+
+          await waitForUpdateEnd(sourceBuffer);
+          if (mediaSource.readyState === "open") mediaSource.endOfStream();
+          progressBar.style.width = "100%";
+          stats.textContent = `Complete! Saved ${formatSize(receivedBytes)} to disk.`;
+        } catch (err) {
+          if (err.name === "AbortError") {
+            stats.textContent = `Stopped. Saved ${formatSize(receivedBytes)} to disk (playable up to this point).`;
+          } else {
+            stats.textContent = `Error: ${err.message}`;
+            console.error(err);
+          }
+        } finally {
+          if (writableStream) {
+            await writableStream.close();
+            writableStream = null;
+          }
+          startBtn.disabled = false;
+          pickBtn.disabled = false;
+          stopBtn.disabled = true;
+        }
+      });
+    });
+
+    stopBtn.addEventListener("click", () => {
+      if (abortController) abortController.abort();
+    });
+
+    refreshInfo();
+  </script>
+</body>
+</html>
